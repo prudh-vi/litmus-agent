@@ -34,6 +34,12 @@ cd litmus-agent
 bun install
 ```
 
+### LLM provider
+
+The LangGraph flow and Tavily searches support either Kimi or your local Codex subscription for LLM calls. Codex handles company resolution, analysis, verdict generation, and extracting stock metrics from Tavily results.
+
+For Codex, install the Codex CLI, run `codex login` with your ChatGPT account, and set `LLM_PROVIDER=codex`. Provide `TAVILY_API_KEY` for searches. Open the app at `http://localhost:3000`. Codex calls use your subscription limits. `CODEX_MODEL` and `CODEX_BIN` are optional overrides. Set `LLM_PROVIDER=kimi` to use Kimi.
+
 ### 2. Set environment variables
 
 Copy the example file and fill in your keys:

@@ -1,4 +1,3 @@
-import { ChatOpenAI } from "@langchain/openai";
 import { Annotation, END, START, StateGraph } from "@langchain/langgraph";
 import {
   AnalysisSchema,
@@ -10,6 +9,7 @@ import {
   type AgentDecision,
   type ResearchBundle,
 } from "@/lib/agent/types";
+import { invokeModel } from "@/lib/agent/model";
 import { researchCompany } from "@/lib/agent/search";
 
 // Each field is a last-value channel. This compact shared state makes every node's
@@ -32,27 +32,12 @@ export type LitmusRun = {
   decision: AgentDecision;
 };
 
-function getModel() {
-  if (!process.env.KIMI_API_KEY) throw new Error("KIMI_API_KEY is not configured.");
-  return new ChatOpenAI({
-    model: process.env.KIMI_MODEL_NAME || "Kimi-K2.5",
-    apiKey: process.env.KIMI_API_KEY,
-    configuration: {
-      baseURL: process.env.KIMI_BASE_URL || "https://oneplug-ai2-resource.services.ai.azure.com/openai/v1",
-    },
-    temperature: 0,
-    // Zero temperature is intentional: a research decision should be reproducible
-    // from the same evidence rather than optimized for creative variation.
-  });
-}
-
 function buildGraph(onProgress?: (event: AgentProgress) => void) {
   // resolve: maps the raw user input to a canonical company name + exchange ticker.
   // This runs before research so downstream nodes always operate on a clean name.
   const resolve = async (state: typeof AgentState.State) => {
     onProgress?.({ step: "resolve", phase: "started", message: `Resolving "${state.companyName}"…` });
-    const resolver = getModel().withStructuredOutput(ResolvedCompanySchema, { name: "resolve_company" });
-    const result = await resolver.invoke([
+    const result = await invokeModel(ResolvedCompanySchema, "resolve_company", [
       [
         "system",
         "You are a financial data assistant. Given any company name, abbreviation, or ticker short form, return the canonical full company name and its primary stock exchange ticker symbol using the format EXCHANGE:SYMBOL (e.g. NSE:LT, NASDAQ:GOOGL, NYSE:TSLA, BSE:RELIANCE). For Indian companies prefer NSE. If the ticker cannot be determined, return an empty string for ticker.",
@@ -80,10 +65,8 @@ function buildGraph(onProgress?: (event: AgentProgress) => void) {
 
   const analyze = async (state: typeof AgentState.State) => {
     onProgress?.({ step: "analyze", phase: "started", message: "Analyzing investment thesis, risks, and market sentiment…" });
-    // withStructuredOutput uses tool use under the hood. It validates the
-    // response against Zod instead of relying on fragile JSON extraction.
-    const analyst = getModel().withStructuredOutput(AnalysisSchema, { name: "investment_analysis" });
-    const analysis = await analyst.invoke([
+    // Both LLM providers validate the response against the shared Zod schema.
+    const analysis = await invokeModel(AnalysisSchema, "investment_analysis", [
       ["system", "You are a careful investment research analyst. Analyze only the supplied evidence. Do not invent facts. Return the requested structured fields."],
       ["human", `Company: ${state.resolvedName || state.companyName}\n\nResearch bundle:\n${JSON.stringify(state.research)}`],
     ]);
@@ -98,8 +81,7 @@ function buildGraph(onProgress?: (event: AgentProgress) => void) {
 
   const decide = async (state: typeof AgentState.State) => {
     onProgress?.({ step: "decide", phase: "started", message: "Writing evidence-backed investment verdict…" });
-    const decider = getModel().withStructuredOutput(DecisionSchema, { name: "investment_verdict" });
-    const decision = await decider.invoke([
+    const decision = await invokeModel(DecisionSchema, "investment_verdict", [
       [
         "system",
         "Act as an investment analyst. Make a conservative invest or pass verdict using only the provided research and analysis. Your structured response is consumed directly by software, so provide no unsupported claims. Ensure the confidence score is returned as a whole percentage number between 0 and 100 (e.g., 75 for 75%), not as a decimal fraction like 0.75.",

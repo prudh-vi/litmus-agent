@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
-import { ChatOpenAI } from "@langchain/openai";
+import { invokeModel } from "@/lib/agent/model";
+import { allowsCodexRequest, checkCodexLogin, usesCodex } from "@/lib/agent/codex";
 import { z } from "zod";
 
 export const runtime = "nodejs";
@@ -29,8 +30,14 @@ export async function GET(request: Request) {
   const tavilyKey = process.env.TAVILY_API_KEY;
   const kimiKey = process.env.KIMI_API_KEY;
 
-  if (!tavilyKey || !kimiKey) {
+  if (!tavilyKey || (!usesCodex() && !kimiKey)) {
     return NextResponse.json({ error: "API keys not configured" }, { status: 503 });
+  }
+
+  if (usesCodex()) {
+    if (!allowsCodexRequest(request)) return NextResponse.json({ error: "Open this app at localhost to use your Codex subscription." }, { status: 403 });
+    try { await checkCodexLogin(); }
+    catch (error) { return NextResponse.json({ error: error instanceof Error ? error.message : "Codex login is required." }, { status: 503 }); }
   }
 
   try {
@@ -55,17 +62,7 @@ export async function GET(request: Request) {
     const context = JSON.stringify(payload);
 
     // 2. Use LLM to extract precise metrics
-    const model = new ChatOpenAI({
-      model: process.env.KIMI_MODEL_NAME || "Kimi-K2.5",
-      apiKey: kimiKey,
-      configuration: {
-        baseURL: process.env.KIMI_BASE_URL || "https://oneplug-ai2-resource.services.ai.azure.com/openai/v1",
-      },
-      temperature: 0,
-    });
-
-    const extractor = model.withStructuredOutput(QuoteSchema, { name: "extract_quote" });
-    const extractionResult = await extractor.invoke([
+    const extractionResult = await invokeModel(QuoteSchema, "extract_quote", [
       [
         "system",
         `You are a financial data extractor. Extract the stock metrics for "${ticker}" from the provided search context. If a value is missing or unclear, output "—". Convert all currencies to USD ($) format. Ensure Market Cap is in USD (e.g. '$3.24T' or '$346bn').`,

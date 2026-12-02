@@ -431,7 +431,7 @@ export function LitmusDashboard() {
   }
 
   const isRunning = status !== "idle" && status !== "complete";
-  const hasWorkspaceContent = status !== "idle" || currentRun !== null;
+  const hasWorkspaceContent = submittedCompany !== "";
 
   return (
     /* Outer page — cream bg, padded, bottom gap for the floating search bar */

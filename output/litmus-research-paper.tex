@@ -1,0 +1,434 @@
+\documentclass[conference]{IEEEtran}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath}
+\usepackage{array}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\usepackage{booktabs}
+\usepackage{cite}
+\usepackage[hidelinks]{hyperref}
+\usepackage{url}
+\urlstyle{same}
+\hypersetup{pdftitle={Litmus: Workflow Observability and Source Provenance in an Equity Research Agent}}
+
+\newcommand{\litmus}{\textsc{Litmus}}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\stagebox}[2]{\fbox{\parbox[c][0.39in][c]{0.93in}{\centering\small\textbf{#1}\\[-1pt]\scriptsize #2}}}
+
+\title{Litmus: Workflow Observability and Source Provenance in an Equity Research Agent}
+\author{\IEEEauthorblockN{Anonymous Author}}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+A research assistant can expose its workflow and return source URLs while leaving individual claims difficult to verify. Litmus is a web prototype that resolves a company identifier, retrieves recent news, synthesizes strengths and risks, and emits a structured invest-or-pass label. This systems case study examines what its schemas, event stream, and saved history establish about an output. We analyzed a pinned implementation and exercised the research endpoint in 18 controlled scenarios using synthetic model, search, and storage responses. Eight scenarios ended with a completion event, seven with a streamed error, and three with an HTTP 400 response before streaming. The nominal case emitted eight ordered progress events. A valid-looking URL absent from the retrieved set reached the persistence boundary, as did an empty source list and a duplicate citation. The findings identify which properties the implementation enforces and where claim-level provenance would require additional checks. We specify a prospective comparison using frozen financial evidence. The controlled scenarios measure software behavior and leave live factual accuracy and investment performance unmeasured.
+\end{abstract}
+
+\begin{IEEEkeywords}
+financial information retrieval, retrieval-augmented generation, source provenance, workflow observability, structured outputs
+\end{IEEEkeywords}
+
+\section{Introduction}
+
+A company research brief commonly combines entity identifiers, reported events, and analytical judgments. An abbreviation can refer to several businesses or securities. A reported number can depend on a currency, reporting period, or unit. An analytical judgment can remain reasonable under one interpretation of a source and weak under another. A system that assembles these elements therefore needs to expose enough context for a reviewer to identify the issuer and check the evidence supporting each material claim.
+
+Large language models can combine external retrieval and structured output in a single application. An execution trace can indicate that a search finished, and a schema can require a decision label, a numeric field, and an array of URLs. These signals are useful to an integrator who needs to see whether the pipeline ran. A reviewer who needs to verify a statement asks an additional question: which passage supports this claim for this issuer at this date? Answering it requires a link between evidence and claims that neither the execution trace nor a URL syntax check provides by itself.
+
+\litmus{} implements a fixed, four-stage sequence for preliminary equity research \cite{litmus}. It resolves an issuer, collects recent news, creates structured analysis, and returns an \code{invest} or \code{pass} label. The browser receives progress events during processing. The terminal API response carries the source bundle and intermediate analysis, whereas saved history retains a smaller decision record. These three representations make it possible to examine what a user, an API client, and a later reviewer can each inspect.
+
+This work asks three questions. \textit{RQ1} asks which stages, outcomes, and storage failures an API client can distinguish. \textit{RQ2} asks which relationships between returned sources and retrieved evidence the implementation checks. \textit{RQ3} asks which artifacts and measurements would be required to evaluate grounding on realistic equity-research inputs. The first two questions are investigated through source inspection and synthetic endpoint experiments. The third is addressed through a prospective protocol with matched baselines and independent evidence labels.
+
+The contribution is a design and evaluation case study. The first contribution is a description of the boundaries between retrieval, synthesis, event delivery, and retention in a working prototype. The second is a suite of 18 reproducible cases that exercises those boundaries and documents counterexamples to citation enforcement. The third is an evaluation design that separates entity resolution, evidence retrieval, claim support, and operational performance. The study does not derive a trading strategy or treat the fixture counts as estimates for a deployed product.
+
+\section{Related Work}
+
+\subsection{Retrieval and Agent Control}
+
+Lewis \textit{et al.} introduced a neural retrieval-augmented generation architecture in which generation conditions on documents from an external index \cite{lewis}. That principle also applies to applications in which a search provider selects the evidence and a hosted model consumes the returned snippets. The implementation in this paper uses one fixed news-search request per research run. It does not train a retriever, learn document representations, or jointly optimize a retrieval model with the generator. Its main design choices are the search request, the fields passed across stages, and the handling of the reported output.
+
+ReAct interleaves model reasoning and actions and can use earlier observations to select later actions \cite{yao}. Self-RAG adds mechanisms to decide when to retrieve and to critique the relevance and support of generations \cite{asai}. In \litmus{}, the graph determines the next operation in advance. A successful analysis always leads to a decision call. There is no model-selected follow-up search or critique loop. The fixed sequence makes it straightforward to specify an expected event trace and locate a failure. It also leaves the system unable to repair incomplete evidence through another retrieval step in the same run.
+
+\subsection{Financial Evidence and Numerical Reasoning}
+
+FinanceBench pairs financial questions and answers with evidence strings from company filings and related material \cite{financebench}. Its design illustrates the value of evidence annotations alongside answer labels. FinQA includes numerical questions and programs over financial reports \cite{finqa}. TAT-QA combines textual passages and table entries and highlights the importance of interpreting units and performing calculations on the appropriate figures \cite{tatqa}. These datasets offer components for evaluating numbers and evidence use in financial synthesis. The news-based, open-ended brief in \litmus{} adds considerations such as entity ambiguity, publication dates, and heterogeneous sources.
+
+A useful evaluation must preserve the distinction between a reported fact and an inferred implication. For example, a filing may establish that revenue changed over a reporting period. An assertion about competitive strength may instead be an interpretation that needs multiple pieces of evidence and explicit qualification. Both types of statements can appear in the same rationale bullet. An evaluation that marks the entire bullet correct based on an overlapping keyword or number can miss an unsupported inference.
+
+\subsection{Attribution and Claim Evaluation}
+
+ALCE assesses answer correctness and citation quality as separate dimensions \cite{gao}. FActScore decomposes long-form text into atomic facts and estimates the fraction with support in a reference source \cite{min}. These ideas motivate scoring both the linkage from claims to retrieved passages and the semantic status of those links. A source list associated with a whole output provides weaker attribution than a claim-to-passage mapping because it leaves the reader to infer which document is intended to support each statement.
+
+In this paper, \textit{source membership} means that a cited identifier belongs to the evidence retrieved for the same run. \textit{Claim support} means that a cited passage substantiates the associated claim under the relevant entity, date, and unit constraints. A member URL can still point to irrelevant evidence. Conversely, a plausible external URL can violate the run-level provenance contract even if it happens to contain a true fact. The two tests are intentionally separate.
+
+\section{System Design}
+
+\subsection{Scope and Data Flow}
+
+A run accepts a free-text company query and returns an issuer name, an optional ticker represented as a string, a bundle of search material, a structured analysis, and a decision. The decision comprises one of two labels, a numeric confidence field, rationale strings, and a URL array. The decision label is a model output without a specified investment horizon, portfolio rule, or payoff model. It is studied here as an application output.
+
+Fig.~\ref{fig:pipeline} summarizes the flow. The path from issuer resolution to the verdict is sequential. The quote and chart features are presentation paths driven by the ticker. Their values are outside the decision graph. This matters when validating a displayed number: a quote on the dashboard may have originated from a different retrieval call and need its own evidence and timestamp.
+
+\begin{figure*}[t]
+\centering
+\stagebox{Resolve}{Issuer and ticker}\hspace{4pt}$\longrightarrow$\hspace{4pt}
+\stagebox{Retrieve}{News bundle}\hspace{4pt}$\longrightarrow$\hspace{4pt}
+\stagebox{Analyze}{Strengths and risks}\hspace{4pt}$\longrightarrow$\hspace{4pt}
+\stagebox{Decide}{Label, rationale, URLs}\\[7pt]
+\small
+\textit{Ticker triggers a separate dashboard quote request. The decision record is sent to storage before the terminal event.}
+\caption{Implemented research workflow. Stage callbacks report starts and successful completions. The decision call receives both the research bundle and the structured analysis.}
+\label{fig:pipeline}
+\end{figure*}
+
+The Next.js application runs the research handler in a Node.js route and keeps the model and service credentials on the server. It uses a LangGraph state graph with last-value channels for company input, resolved name, ticker, research, analysis, and decision. The callback that generates progress events sits outside the shared state. This lets the state carry the intermediate results independently of the textual log emitted to the client.
+
+\subsection{Resolve the Issuer}
+
+The route parses JSON and trims the company string before applying its two-to-120-character rule. The resolver receives the accepted string and prompts the model to return a canonical name and a primary ticker in an exchange-qualified form. It requests a preference for the National Stock Exchange for Indian companies and allows an empty ticker when the ticker cannot be determined. Both fields are validated as strings. The resolver does not check the result against an authoritative security master.
+
+Separating resolution gives downstream components a common company name and gives the dashboard an early ticker for its display branch. It also concentrates entity ambiguity at one stage. A format-valid ticker can still identify the wrong listing. Likewise, a ticker and a canonical name can each appear plausible while referring to different security identities. The subsequent news request uses the canonical name rather than the ticker, so validating ticker format alone does not protect the search query from issuer mismatch.
+
+An empty ticker does not stop the graph. The research node can proceed with a usable resolved company name. If that name is empty, it uses the original input. These behaviors improve availability for name-based queries, but a blank or ambiguous identifier gives the evaluator a reason to inspect the evidence more closely. A future evaluation should record issuer match and listing match separately when several securities legitimately share a corporate name.
+
+\subsection{Retrieve the News Bundle}
+
+The application issues a POST request to Tavily with the resolved company name followed by terms for recent news, financial results, revenue, earnings, and business overview. It requests advanced search on the news topic for a 90-day window with a maximum of eight results and a provider-generated answer \cite{tavily}. The request instructs the framework to bypass its fetch cache. The application relies on the provider for ranking and window enforcement. It does not perform an additional date filter, rescore the returned items, or cross-check retrieved news against filings.
+
+Results without a truthy title or URL are discarded. If no usable results remain, the retrieval stage raises an error. Each retained result supplies a title, URL, optional publication date, and text. When text is missing, the code substitutes a placeholder string. The resulting bundle has a dedicated source list deduplicated by URL string and a news-item array that can retain duplicate URLs. A malformed retained URL causes the bundle schema to reject the response.
+
+The bundle also contains a fundamentals summary and a short market-context string. The summary uses the provider answer when present. Otherwise, it concatenates available text from the first three retained search results. Since the summary and the result list are different fields, a reviewer cannot assume that every statement in the summary maps directly to a particular snippet. The analysis and decision stages both receive the bundle, so a summarization error can influence more than one call.
+
+A fixed recent-news window makes experiments easier to describe, but it can omit a baseline reporting period, an older filing, or a security event that remains material. A missing date is allowed in the schema and remains absent in the output. The route cannot infer publication time merely from a service-side time filter. An evidence-quality evaluation therefore needs to inspect the dates and contents actually returned.
+
+\subsection{Analyze and Produce a Decision}
+
+The analysis stage asks the model to use only the supplied bundle and to return strengths, risks, and a sentiment drawn from positive, neutral, and negative. The schema validates the enum and the two string arrays. The decision stage receives the research bundle and the parsed analysis. Its prompt requests a conservative outcome and a whole percentage confidence value. All three research-model calls default to Kimi K2.5 and temperature zero in the reviewed revision. This configuration does not guarantee repeatability across provider versions, model deployments, or changes in retrieved input.
+
+The decision schema enforces an \code{invest}/\code{pass} enum, a numeric confidence between 0 and 100, three to six rationale strings, and at most twelve URLs. The numeric rule does not require an integer. The source array has no minimum size or uniqueness constraint. A URL is tested for syntax independently of the retrieved URL list. A difference between a prompt instruction and endpoint validation is therefore observable without needing to measure how often a hosted model obeys that instruction.
+
+The intermediate analysis supplies a consistent place to represent supportive and adverse information. It also adds a dependent model call. Unsupported statements can propagate from analysis to decision, and an earlier resolution mistake can affect every subsequent component. The decision prompt receives the original evidence as well as the analysis, which makes the evidence available at the point of synthesis. The application has no independent claim verifier that checks how the model used it.
+
+\subsection{Event Delivery and Persistence}
+
+The research handler returns a Server-Sent Events stream in response to POST. The browser uses \code{fetch} and parses the stream body. Each stage can produce a start event and, if it succeeds, a done event. Messages include the resolved ticker when available, the number of retrieved items and distinct URLs, the sentiment and analysis counts, and the final decision label. They summarize externally defined stage transitions. Underlying model reasoning and detailed source passages are absent from these progress messages.
+
+A malformed JSON body or an out-of-range string is rejected before the stream starts. In-stream failures use an \code{error} event because the response status is already set. After the decision succeeds, the handler attempts to store the canonical company name, decision, confidence, rationale, and URLs. If persistence throws, the handler returns a \code{complete} event containing the computed decision, a null saved record, and a storage error. The stream then closes. This preserves a usable result when history storage fails while providing an explicit status for clients that care about retention.
+
+The browser renders progress and decision content and can construct an in-memory history entry when storage fails. In the reviewed dashboard, source URLs are carried in the response and decision data. The visible rationale has no claim-level source links. Saved history rows omit the ticker, original query, retrieved snippets, search configuration, and intermediate analysis. The schema provides an indexed creation timestamp and permits public read access to the history table through its read policy. A later reviewer can inspect saved rationale and URLs but cannot reconstruct the evidence as seen by the model using the history row alone.
+
+\begin{table}[t]
+\caption{Artifacts Available at Each Boundary}
+\label{tab:artifacts}
+\centering\small
+\begin{tabular}{@{}L{0.95in}L{2.23in}@{}}
+\toprule
+Boundary & Material available to a reviewer \\
+\midrule
+Progress event & Stage, phase, short message, issuer and ticker on resolution \\
+Terminal event & Final graph state, research bundle, intermediate analysis, decision, storage result \\
+Saved row & Canonical name, label, confidence, rationale array, model-provided source URLs, timestamp \\
+Quote response & Display metrics as strings, derived through a separate search and model extraction \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The separate quote handler requests basic web search and up to three results, then prompts the model to extract fields and express monetary amounts in dollars. It represents the returned numbers as strings and does not supply a verified exchange rate or a deterministic conversion step. The chart uses an exchange-qualified ticker in its own widget. Neither path was executed by the controlled research tests. Their distinct origins are documented because a displayed quote and a rationale may otherwise be interpreted as sharing the same evidence.
+
+\section{Controlled Evaluation}
+
+\subsection{Implementation and Instrumentation}
+
+The evaluated revision was \code{5568315} of the public repository \cite{litmus}. The fixture runner used Bun~1.3.8 and invoked the actual research POST function with standard \code{Request} objects. It executed the real graph transitions, search-response parsing, schema checks, and event serialization. It replaced the model client with fixed responses keyed by the requested schema, intercepted the Tavily fetch, and replaced the server persistence function with a recorder. No hosted API keys or network access were required during these runs.
+
+The model fixture returned the fictional issuer Acme Robotics and, by default, \code{NASDAQ:ACME}. The nominal retrieval payload included two titled items with the same reserved-domain URL. The analysis fixture returned a neutral sentiment, one strength, and one risk. The nominal decision returned \code{pass}, confidence 50, three rationale strings, and the retrieved URL. The fixture did not attempt to judge whether the reasoning strings made financial sense. It used them to exercise the shape and data flow that the endpoint actually checks.
+
+We changed one boundary condition per scenario, with one compound case for an empty ticker and an accepted, whitespace-padded two-character company input. The runner reset its call logs before each case. It checked the HTTP status, content type for streamed responses, serialized progress order, terminal event and body, search request parameters, and calls to the persistence substitute. For successful cases, it checked that the decision received by persistence matched the decision in the terminal event. For failures, it checked that the expected stage raised an error and that the substitute recorded no write attempt.
+
+A write count refers to invocations of the substituted persistence function. It does not indicate a durable Supabase record. The fixture also reads the whole response body before parsing event frames. This is sufficient to verify serialized order and terminal content. It cannot measure arrival times, buffering across a reverse proxy, or browser behavior when a frame is split across network chunks.
+
+\subsection{Expected Trace and Invariants}
+
+Let a successful stage emit \(s_i\) on start and \(d_i\) on completion, with \(i\) identifying resolution, retrieval, analysis, or decision. The expected nominal trace is
+\begin{equation}
+  (s_1,d_1,s_2,d_2,s_3,d_3,s_4,d_4,\mathsf{complete}).
+  \label{eq:trace}
+\end{equation}
+A failure after \(s_i\) replaces the remaining suffix with \(\mathsf{error}\). Storage is attempted after \(d_4\) and before the terminal event. Input rejection precedes all progress events and the storage call. These expectations follow from the reviewed handler and apply to the branch conditions exercised by the fixtures.
+
+For citation provenance, let \(R\) be the set of URL strings in the retrieval bundle and \(C\) the sequence of URLs in the decision. A minimal membership rule would require
+\begin{equation}
+  \forall u \in C,\quad u\in R .
+  \label{eq:membership}
+\end{equation}
+Empty and duplicate citations require separate policies. An empty sequence satisfies Eq.~\eqref{eq:membership} vacuously, while repeated citations do not violate membership. Claim support requires a stronger mapping between each checkable claim and one or more passages. The experiments probe these distinctions through observable inputs and outputs.
+
+\subsection{Scenario Selection}
+
+The cases cover the nominal trace, early request rejection, unusable retrieval, decision schema violations, successful results with incomplete source information, and persistence failure. A scenario count is a coverage description. Cases were deliberately selected and their frequencies are not representative of common inputs. Each case ran once with fixed fixtures. The input cases exercise both sides of the size rule and malformed JSON. The retrieval cases distinguish provider failure, lack of usable search items, and rejection of a retained item at schema validation. The provenance cases vary only the decision's URL array, isolating model-produced citation information from evidence collection.
+
+\begin{table*}[t]
+\caption{Observed Outcomes of the 18 Controlled Scenarios}
+\label{tab:tests}
+\centering\small
+\begin{tabular}{@{}lL{2.12in}rlrrL{1.68in}@{}}
+\toprule
+ID & Input or dependency variation & HTTP & Terminal event & Progress & Writes & Observed detail \\
+\midrule
+R01 & Nominal fixtures & 200 & Complete & 8 & 1 & Two items, one unique URL \\
+R02 & Empty search result array & 200 & Error & 3 & 0 & No usable sources \\
+R03 & Rationale array contains two strings & 200 & Error & 7 & 0 & Minimum length enforced \\
+R04 & Verdict cites a valid unretrieved URL & 200 & Complete & 8 & 1 & URL reaches write boundary \\
+R05 & Persistence operation throws & 200 & Complete & 8 & 1 & Verdict returned, saved row null \\
+R06 & One-character company input & 400 & None & 0 & 0 & Rejected before stream \\
+R07 & Malformed JSON & 400 & None & 0 & 0 & Rejected before stream \\
+R08 & Company input of 121 characters & 400 & None & 0 & 0 & Rejected before stream \\
+R09 & Padded two-character input and empty ticker & 200 & Complete & 8 & 1 & Retrieval uses resolved name \\
+R10 & Search provider returns HTTP 429 & 200 & Error & 3 & 0 & Upstream failure streamed \\
+R11 & Only search item lacks a title & 200 & Error & 3 & 0 & Item filtered, retrieval stops \\
+R12 & Retained item has an invalid URL & 200 & Error & 3 & 0 & Bundle schema rejects URL \\
+R13 & Verdict contains no source URLs & 200 & Complete & 8 & 1 & Empty array reaches write boundary \\
+R14 & Verdict confidence is 50.5 & 200 & Complete & 8 & 1 & Fractional value accepted \\
+R15 & Verdict confidence is 101 & 200 & Error & 7 & 0 & Upper bound enforced \\
+R16 & Verdict cites thirteen URLs & 200 & Error & 7 & 0 & Maximum length enforced \\
+R17 & Verdict repeats the same retrieved URL & 200 & Complete & 8 & 1 & Duplicate entries preserved \\
+R18 & Search item lacks date and snippet & 200 & Complete & 8 & 1 & Date omitted, placeholder used \\
+\bottomrule
+\end{tabular}
+\vspace{2pt}
+
+\parbox{0.94\textwidth}{\footnotesize Progress counts include only start and done events. Writes count calls to the persistence substitute, including the simulated failure in R05. A terminal event of None indicates a JSON response before streaming.}
+\end{table*}
+
+\subsection{Results for Workflow Observability}
+
+Table~\ref{tab:tests} records 18 expected outcomes verified by the fixture assertions. Eight cases produced \code{complete}, seven produced a streamed \code{error}, and three returned HTTP 400 with no stream. The nominal case emitted the eight progress events in Eq.~\eqref{eq:trace}. In the four retrieval failures, the final progress message announced the start of retrieval, and no analysis or decision model calls followed. In the three decision failures, the last progress message announced the start of the decision stage. The order identifies the stage that stopped in these cases.
+
+The status-code behavior illustrates two separate checks for a client. An HTTP 200 status indicates that streaming began. The terminal event determines whether the computation completed. In R10 the simulated search-service HTTP 429 resulted in a research-route HTTP 200 followed by an error event. Monitoring only the research endpoint's HTTP status would miss this case. In R05 the verdict remained available under a completion event despite the storage error, so a client that needs a durable history entry must also read the persistence fields.
+
+R09 and R18 show where the application tolerates missing metadata. An unresolved ticker did not block entity-name search. The terminal result carried an empty ticker. A retrieved item with a title and URL was accepted with its date omitted and a placeholder snippet. These behaviors can preserve availability, but the route's completion status does not reflect whether evidence is sufficient to support the verdict. More comprehensive tests would vary ranked retrieval quality, dates, and entity match separately.
+
+\subsection{Results for Source Provenance}
+
+R04 kept retrieval identical to the nominal case and changed the verdict URL to a different valid string. The route returned that string in the decision and passed it unchanged to storage. Thus Eq.~\eqref{eq:membership} is not enforced on the reviewed execution path. Because the fixture supplies the source explicitly, the result isolates the application's check. It does not estimate the probability of an actual provider producing an unretrieved citation.
+
+R13 and R17 expose two additional decisions left to the model. An empty source array was accepted. A repeat of a retrieved URL remained duplicated in the decision. In R01 the retrieval bundle itself deduplicated the list derived from the two news entries. The asymmetry shows that the retrieval URL list and the verdict URL array are maintained independently. It also shows why counting distinct retrieved URLs cannot serve as a proxy for citation coverage in the final text.
+
+Decision validation worked where its schema expressed the requirement. In R03 the endpoint rejected two rationale strings. In R15 it rejected confidence above 100. In R16 it rejected thirteen source URLs. R14 accepted a fractional confidence inside the numeric range even though the prompt requests a whole percentage. That case illustrates the difference between schema and instruction at a second field and is independent of citation validity.
+
+\subsection{Interpreting the Evidence}
+
+Three properties are established at different levels. Shape validation constrains some fields and may stop malformed decisions before persistence. Stage visibility explains which operations ran and where an observed failure occurred. Claim verification requires comparing output statements against identified passages. A completed run with a nonempty URL list still needs review for attribution, numerical consistency, and issuer match.
+
+A stub can supply a schema-valid result that is semantically incorrect and determine whether downstream code rejects it. It cannot determine whether the hosted structured-output client would reject, repair, or occasionally generate that same payload. The hosted model interface and its provider behavior require a separate test that captures actual responses. The fixtures are therefore tests of the implemented boundary once a response reaches the local graph.
+
+\section{Provenance Requirements and Design Options}
+
+The evaluation suggests a way to specify what evidence the application would need for review. This section describes design options. They were not implemented or measured in the examined revision. The options address entity identity, retrieved evidence, the decision's citation fields, and reconstruction from saved history.
+
+\subsection{Assign Stable Evidence Identifiers}
+
+A run could record one evidence entry for each retained source result, with a run-local identifier, provider result position, returned URL, title, publication time if available, retrieval timestamp, and exact input text. Retaining the snippet consumed by the model would protect the audit trail when the web page later changes. If a complete document is available under an appropriate retention policy, its fingerprint and an excerpt locator could connect the snippet with that version of the underlying source.
+
+A URL serves as a useful human-readable pointer but has limitations as a primary key. Redirects and canonicalization can create several URLs for one page, and a single URL can serve different content over time. A run-local identifier preserves the identity of the actual retrieved item. The system can retain the raw address for display and maintain a normalized form for duplicate detection. Reviewers can then see whether two items share a location or content while preserving the evidence seen by the model.
+
+\subsection{Bind Claims to Evidence}
+
+The decision contract could replace a free URL array with explicit relations between checkable claims and the evidence identifiers provided to the model. For each returned link, the application could check that the identifier exists in the same run. A minimally useful contract also records the specific passage or excerpt range. It can require a citation for a claim that presents itself as a sourced fact and record an explicit insufficient-evidence status when the available material does not support a requested statement.
+
+Membership checking is a low-cost structural validation step. It enforces that a reference exists in the retrieved bundle and allows the interface to generate a clickable source from trusted run data. It still cannot tell whether a claim misreads the passage. A passage stating that a measure rose in one regional segment may not support a statement about whole-company growth. Semantic verification depends on the relationship among the passage, entity, reported scope, period, and units.
+
+Some claims are evaluative or predictive. The evidence can establish the premises while the judgment remains uncertain. A suitable representation would identify such a claim as analysis, show supporting premises, and give the reviewer access to countervailing evidence. It would also preserve the distinction between a label produced by a model prompt and an estimate with a defined target, such as the empirical probability that a claim is supported.
+
+\subsection{Retain Enough Context for Review}
+
+A history row can remain small and still reference a separate run manifest. A manifest can preserve the original query, resolved entity, query parameters, timestamps, model identifier, prompt version, terminal outcome, source records, and intermediate analysis subject to an explicit retention policy. It would give a reviewer access to the evidence used for a given run even after retrieval results or prompts change. The policy also needs to account for storage cost, public history access, and restrictions on reproducing provider-supplied text.
+
+A replay of deterministic parsing and checks uses archived inputs to confirm software behavior. A replay of model inference reruns a provider call and may produce a different output even with an identical input. The distinction should appear in a reproducibility claim. Saving the actual output and the inputs consumed by the model makes later review possible without requiring bit-for-bit inference reproduction.
+
+The same retention choice affects what the UI can show. A rationale bullet can display its cited passages when identifiers are available at the claim level. A progress panel can independently indicate whether retrieval and persistence completed. If the evidence is missing or the saved history cannot recover it, the interface can present that state with the record. These displays answer different user questions and rely on different parts of the data contract.
+
+\section{Prospective Evaluation with Financial Evidence}
+\label{sec:future}
+
+\subsection{Objectives and Study Units}
+
+A prospective study should determine whether the staged design improves evidence use under matched inputs and where errors enter the pipeline. A unit of evaluation is a company query with an explicit cutoff timestamp. The same company can generate multiple units through aliases, share-class queries, or different cutoff dates. Because such units are correlated, the issuer is the natural clustering unit for uncertainty estimates. Randomization and resampling should also respect the issuer if the study compares methods.
+
+A starting design would sample 120 issuers with 40 per coverage stratum, using three strata defined before sampling: clear identifiers, ambiguous identifiers or listings, and sparse eligible coverage. Stratification rules should use an independently constructed issuer list and evidence inventory. The number is a proposed initial design, with final sample size based on pilot variance and the precision needed for the primary outcome. None of these cases were collected or scored in the fixture study.
+
+For each unit, an annotation record should specify the accepted issuer and listings, date cutoff, eligible source versions, and a small set of facts a reviewer expects to be relevant. An alias can be intentionally ambiguous. In that situation, the record should allow a clarification outcome and enumerate any plausible issuer matches. The study should report the ambiguous subset separately so that a forced guess does not count as a successful resolution.
+
+\subsection{Build a Frozen Evidence Corpus}
+
+The evaluation should include primary financial disclosures where available, along with eligible news coverage. Filings, exchange notices, issuer announcements, and dated earnings releases can provide a reference for quantitative claims. News evidence can cover context absent from a filing. Each record should distinguish a publication date from the reporting period discussed. For numerical items, the reference should include currency, scale, accounting basis where relevant, and the exact span or table cell.
+
+Every comparison should use evidence that existed on or before the cutoff. Source timestamps and content snapshots are necessary even for a historically filtered search, because publication times can be absent and newer versions can incorporate later information. When a source lacks a verifiable publication timestamp, the study can flag it as temporally uncertain and report the fraction of results affected. This avoids treating provider search settings as independent proof of chronology.
+
+In end-to-end mode, each system receives the same company input and cutoff and runs its full method. This mode measures the combined effects of resolution, retrieval, and synthesis. In frozen-input mode, all systems receive the same verified entity and evidence snapshot. This mode isolates how each synthesis method uses a common evidence set. Reporting both modes helps show whether a difference came from source access, issuer lookup, or the synthesis design.
+
+\subsection{Matched Systems and Ablations}
+
+The primary baseline is a single synthesis call with the same model, context, output schema, and maximum response length as the staged system. It receives the same bundle in frozen-input mode. Giving it the bundle directly provides a comparison for the additional analysis call. A retrieval-free baseline receiving the verified entity and cutoff measures how strongly external context affects observable factual outputs. A separate curated-evidence condition can estimate whether errors are driven by the source set available to both synthesis methods.
+
+For attribution, compare a flat URL array with claim-level evidence identifiers and with membership checking applied. The membership condition measures what enforcement adds directly. The claim-level condition measures both source coverage and reviewer effort. A summary-ablation condition can omit the provider-generated answer and preserve snippets so that the effect of the additional derivative summary is visible. The study should record latency and token use for all conditions because these design choices change computational work.
+
+\begin{table}[t]
+\caption{Proposed Comparisons and the Effects They Isolate}
+\label{tab:conditions}
+\centering\small
+\begin{tabular}{@{}L{1.08in}L{2.10in}@{}}
+\toprule
+Condition & Measurement objective \\
+\midrule
+Staged vs.\ one-pass & Additional value of the intermediate analysis under identical evidence \\
+Retrieved vs.\ no retrieval & Effect of giving the model external context \\
+News vs.\ curated evidence & Sensitivity to evidence quality and coverage \\
+Flat vs.\ claim-linked references & Passage attribution and reviewer effort \\
+With vs.\ without source summary & Effect of derivative text alongside source snippets \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Where the provider supports a pinned model version, use it for every synthesis condition. Save the exact messages and output. Run methods on the same data splits, and assign prompts before scoring the main set. A pilot can establish annotation time, adjudication rules, and likely effect sizes. Changing templates or evidence independently for different methods would confound the comparison.
+
+\subsection{Metrics and Annotation}
+
+Entity evaluation should report exact issuer match and exact listing match against the accepted set for each query. It should also distinguish abstention, ambiguous but allowable results, and incorrect resolution. Evidence retrieval should report availability of at least one primary source, the fraction of snippets with verifiable publication dates, eligible-source recall when an evidence inventory exists, and rank-sensitive coverage when reviewers have marked several relevant documents. An incorrect entity can produce perfectly topical evidence for a different company, so both entity and source checks are required.
+
+For run \(j\), let \(R_j\) be the retrieved evidence identifiers and \(C_j\) the list of citations returned by the system. When \(C_j\) is nonempty, define citation membership as
+\begin{equation}
+ M_j=\frac{\sum_{c\in C_j}\mathbf{1}[c\in R_j]}{|C_j|}.
+ \label{eq:membermetric}
+\end{equation}
+The condition with URLs should use a fixed normalization rule published before scoring. For citation-free runs, report the fraction with no citations and leave \(M_j\) undefined. Report duplicate citations separately so that repeated references cannot inflate the apparent evidence base. Membership should be accompanied by evidence coverage at the level of checkable claims.
+
+To score claim-level support, split each rationale into checkable propositions and identify any projections or opinions. Annotators judge whether the cited passage supports the proposition for the correct entity and timestamp. Use labels for supported, partially supported, contradicted, and insufficient evidence. Treat inaccessible passages as a separate missing-evidence condition and document how they enter each aggregate. Report annotation agreement before adjudication and retain the disagreements for error analysis.
+
+Define \(K_j\) as the set of checkable claims in run \(j\). For each \(k\in K_j\), let \(a_{jk}=1\) if an explicit citation points to an accessible passage and \(a_{jk}=0\) otherwise. Let \(s_{jk}=1\) if the cited evidence supports the claim under the published rubric. The run-level direct support rate is
+\begin{equation}
+ S_j=\frac{\sum_{k\in K_j} a_{jk}s_{jk}}{|K_j|}.
+ \label{eq:support}
+\end{equation}
+Claims with no traceable citation contribute zero to this measure. A source-assisted diagnostic can separately let reviewers search the entire frozen bundle for support. The gap between the two measures distinguishes poor attribution from poor evidence. Report the rate of runs without checkable claims and the number of claims per run so that terse outputs cannot earn high ratings merely by avoiding factual content.
+
+The current flat citation format does not automatically map a rationale to a citation. In a matched study, support recoverable from flat-list outputs can be evaluated by asking reviewers to map claims to the returned citations and recording the time required. The automatic mapping coverage for that format is a separate quantity. Labeling those measures explicitly avoids granting the flat list a capability it does not implement.
+
+\subsection{Annotation Procedure and Worked Example}
+
+Before running the main comparison, annotators should practice on a pilot set that includes a unit mismatch, issuer mismatch, stale reporting period, and a plausible inference with insufficient premises. For the main set, two reviewers should independently label evidence support without seeing the method identity where feasible. A third reviewer or agreed adjudication process should resolve disagreements. If the citation formats reveal the condition, the study should report the extent to which blinding was possible.
+
+Consider a fictional example. A frozen excerpt states that Acme's European segment revenue increased 12\% in the second quarter, in euros, from the corresponding quarter a year earlier. A generated claim that Acme's total company revenue increased 12\% has a citation that belongs to the run. Its cited passage does not establish the company-wide result. A claim that second-quarter European segment revenue increased 12\% year over year is supported by the same excerpt. A claim that European demand will grow another 12\% next quarter is a projection, which the reported observation alone does not justify.
+
+This example also shows why confidence needs a defined target. If the system estimates the probability that a checkable claim is supported, one could compare those stated probabilities with adjudicated labels and inspect reliability across confidence bands. The current scalar attaches to the binary verdict and has no documented event or horizon. The proposed main study should report it descriptively.
+
+\subsection{Analysis and Operational Measures}
+
+Specify the primary comparison and outcome before seeing results. One option is the paired difference between staged and one-pass methods in the mean direct support rate over eligible issuers. Use paired, issuer-clustered bootstrap intervals to account for shared inputs and related cases within an issuer. Report the distribution of per-issuer effects, the number of observed claims, and the fraction of runs with usable evidence. For claims judged under a fixed corpus, macro-averaging by issuer prevents a small number of unusually verbose runs from dominating the result.
+
+The study should publish results for all issued queries. Use a separate conditional analysis for completed runs, since a successful-run-only analysis can hide failures on difficult cases. Report rates of malformed outputs, in-stream errors, missing evidence, unresolved issuers, and storage failures alongside factual measures. If the main outcome is accompanied by many ablations or stratum-specific tests, label confirmatory and exploratory comparisons and report uncertainty accordingly.
+
+For operational performance, capture time to first progress event, time to resolution, time to terminal event, total provider calls, and token use where available. Measure both server-side events and client receipt if network behavior is part of the objective. Latency distributions should identify where measurements were collected and whether external caches were warm. A different model or pricing period can change the cost comparison even with identical code.
+
+Verification effort is a useful human-facing measure. Ask readers to locate a supporting passage and decide whether the claim is supported, and time the task. Track whether reviewers can complete it at all. Compare presentation conditions using the same claim and evidence where possible. This would test whether visible source links help users review the result, an outcome that cannot be established simply by checking that a citation field exists.
+
+\section{Threats to Validity}
+
+\subsection{Internal Validity}
+
+The runner exercised the real handler and graph while replacing model, search, and storage interfaces. This isolates application behavior after provider outputs cross those boundaries. It does not exercise the hosted structured-output implementation, the Next.js server's complete HTTP stack, web delivery through a reverse proxy, or Supabase's insert and access policies. The test summarized a simulated storage failure and an invocation of the persistence boundary. A live database would be necessary to establish what durable state was written.
+
+The scenarios are finite and deterministic. They cover selected failures in input parsing, retrieval, and decision validation. They omit malformed resolver output, analysis-stage rejection, transport interruption, multiple concurrent requests, and the behavior of a browser reconnecting after interruption. Those omissions limit claims about how broadly the endpoint handles failures. The route also passes a typed research response to the browser, whose parsing and rendering behavior was inspected in code only.
+
+\subsection{Construct Validity}
+
+An ordered trace measures whether callbacks ran and were serialized. It does not measure whether the search items were relevant or the reasoning was accurate. A persisted rationale is a saved model-produced explanation, with no direct relationship to hidden model computations established by this study. An accepted decision is therefore available for review, with its content still subject to evidence checks.
+
+A valid URL indicates syntax at the schema boundary. It does not verify reachability, authorship, temporal eligibility, article identity, or support. Even a successful membership check has limited meaning when the source is a short excerpt or a derivative summary. The workflow and provenance terms in the paper are defined around these observable properties.
+
+\subsection{External Validity}
+
+The fixtures use one fictional issuer and reserved domains. They provide direct counterexamples to validation properties for the pinned revision. They cannot predict the frequency of those cases in live workloads, how often providers return missing fields, or how different retrieval and model versions behave. The observed counts describe test coverage only. They do not form a representative sample of issuers or queries.
+
+News quality, security identifier conventions, provider indexes, and financial reporting access vary across markets. A prospective dataset should record where each reference document came from and evaluate the uncertain cases separately. A result from a single geography or issuer-size stratum should not be generalized to all publicly listed companies. The query window and provider reliance likewise restrict conclusions about source coverage in other domains.
+
+\section{Discussion}
+
+For RQ1, the route supplies an execution trace and terminal event that distinguish several classes of failure. An HTTP success status can accompany a streamed error, and a complete result can carry a persistence error. The three fields that matter to an API consumer are the response status, terminal event type, and storage result. Reading all three allows a client to distinguish request rejection, failed computation, transient availability of a result, and the successful response returned by the storage layer.
+
+For RQ2, the schemas constrain output shape, but the source list lacks run-level membership enforcement. The controlled counterexamples distinguish an unretrieved URL from absent and duplicate references. These failures can be made less ambiguous with explicit evidence identifiers and claim-to-passage relations. The additional design work is small for membership checking and more involved for semantic support, where the system must account for interpretation, time, and numerical scope.
+
+For RQ3, a fair evaluation needs to combine archived evidence, issuer-level sampling, matched synthesis comparisons, and careful labeling of claim support. Frozen evidence lets investigators isolate the synthesis stages, while end-to-end tests provide a realistic measure of entity and retrieval failures. Separate operational and factual outcomes are necessary because stage visibility can improve debugging even if the underlying factual support remains unchanged.
+
+A linear graph helps localize faults and lets the browser describe progress. A retained, claim-linked evidence record permits checking specific statements against what the system actually saw. The evidence boundary matters most as outputs move from transient browser display into a shared history that may outlive the sources used to generate them.
+
+\section{Conclusion}
+
+\litmus{} implements a staged equity-research interface with explicit progress events, typed output, and a separate persistence boundary. Eighteen controlled scenarios confirmed the expected order and termination behavior for the tested paths. The route accepted unretrieved, absent, and duplicate source references, showing where syntax and trace visibility leave evidence provenance unresolved. The proposed evaluation would measure issuer identity, source membership, claim support, and reviewer effort under matched evidence. Live factual accuracy, calibration, and investment outcomes remain open empirical questions.
+
+\appendices
+\section{Reproducing the Controlled Scenarios}
+
+Use the repository revision in \cite{litmus} with its installed application dependencies and Bun~1.3.8. Place the accompanying \code{litmus-ieee-fixtures.mts} in the repository's \code{output} directory and run the following from the repository root:
+\begin{quote}
+\small\code{bun output/litmus-ieee-fixtures.mts}
+\end{quote}
+The fixture process supplies placeholder environment values, so no service credentials are required. A successful run prints a line for each identifier in Table~\ref{tab:tests} and a final assertion summary. R05 logs a simulated persistence error before returning a complete event. That line is expected. The runner works by intercepting external component boundaries in its own process and leaves application files and stored history untouched.
+
+Scenario identifiers map to the explicit records in the fixture file. The three progress outcomes are zero frames before rejection, a prefix ending in a stage start before an error, and the full eight progress frames before completion. For completions the runner compares the persistence input against the expected decision and checks that it matches the terminal verdict. For provenance cases this comparison preserves the exact submitted URL strings, which is necessary for testing whether the route changes or rejects them.
+
+\section{Evidence Records for a Follow-up Study}
+
+The prospective design requires enough context to tell apart a fact that could have been retrieved, a fact present in the inputs, and a fact supported by the output's citation. The following record structure would preserve those distinctions. Each proposed record has a stable key so that a reviewer can join the source, run, and claim tables without relying on order or URL formatting.
+
+\subsection{Query and Source Records}
+
+A query record would contain an input identifier, original company text, cutoff time with time zone, reference issuer and allowable listings, and the query's sampling stratum. Sources would each record the publisher, publication time and retrieval time, source category, raw URL, normalized URL where available, and stable content hash or version reference. A passage record would name its source, identify either a span of text or a table cell, and preserve the exact excerpt supplied to the model. These fields support inspection of duplicate or updated articles without changing the content used for evaluation.
+
+In a timed study, a publication time can be precise, date-only, or unknown. If the provenance evidence provides only a calendar date, a cutoff inside that date should be evaluated under the study's predeclared uncertainty rule. A retrieval timestamp verifies when the system acquired the content and cannot by itself establish when the publisher first made it available. For archival integrity, a source version should also carry the evidence used to assign temporal eligibility.
+
+\subsection{Run and Claim Records}
+
+A run record can list the condition, model and prompt versions, resolver output, ordered source identifiers, model-provided citations, latency readings, terminal event, and persistence result. The claim table would use a run identifier and output character offsets so that each adjudicated proposition can be recovered from the exact response. It would store the linked passage identifiers, annotation status for each reviewer, adjudicated label, and a short reason code, such as currency mismatch, incompatible reporting period, or unsupported extrapolation. Source membership for a valid structured citation can then be recomputed without reading the text again.
+
+A one-sentence rationale can contain several propositions with different levels of support. For example, a statement that revenue grew and that management attributed the increase to a price change contains a reported outcome and an attribution. If a filing verifies the outcome but gives no reason, the reviewer should judge the propositions separately. The claim record can preserve the link to the same original sentence in both entries and specify which part of the statement needs further evidence.
+
+\newpage
+\subsection{Reporting Missingness}
+
+A release accompanying any follow-up study should include the number of attempted runs and, separately, the number eligible for each metric. Runs rejected before streaming, runs with no decision, and successful decisions with no citations are operationally different. If a denominator is zero, record that metric as undefined and report the underlying count. Publishing these counts prevents a high conditional score from hiding incomplete coverage, and allows readers to compare systems with different patterns of missing results.
+
+\begin{thebibliography}{00}
+\raggedright
+
+\bibitem{litmus}
+Litmus Agent, ``Litmus: Investment research agent'', GitHub repository, revision \mbox{\code{5568315}}. [Online]. Available: \url{https://github.com/prudh-vi/litmus-agent/tree/5568315446a610df62896fd259d91d944fe7435c}
+
+\bibitem{lewis}
+P. Lewis \textit{et al.}, ``Retrieval-augmented generation for knowledge-intensive NLP tasks'', in \textit{Advances in Neural Information Processing Systems}, vol. 33, 2020. [Online]. Available: \url{https://arxiv.org/abs/2005.11401}
+
+\bibitem{yao}
+S. Yao \textit{et al.}, ``ReAct: Synergizing reasoning and acting in language models'', in \textit{Proc. Int. Conf. Learn. Representations}, 2023. [Online]. Available: \url{https://arxiv.org/abs/2210.03629}
+
+\bibitem{asai}
+A. Asai, Z. Wu, Y. Wang, A. Sil, and H. Hajishirzi, ``Self-RAG: Learning to retrieve, generate, and critique through self-reflection'', in \textit{Proc. Int. Conf. Learn. Representations}, 2024. [Online]. Available: \url{https://arxiv.org/abs/2310.11511}
+
+\bibitem{financebench}
+P. Islam, A. Kannappan, D. Kiela, R. Qian, N. Scherrer, and B. Vidgen, ``FinanceBench: A new benchmark for financial question answering'', \textit{arXiv:2311.11944}, 2023. [Online]. Available: \url{https://arxiv.org/abs/2311.11944}
+
+\bibitem{finqa}
+Z. Chen \textit{et al.}, ``FinQA: A dataset of numerical reasoning over financial data'', in \textit{Proc. Conf. Empirical Methods Natural Language Processing}, 2021. [Online]. Available: \url{https://arxiv.org/abs/2109.00122}
+
+\bibitem{tatqa}
+F. Zhu \textit{et al.}, ``TAT-QA: A question answering benchmark on a hybrid of tabular and textual content in finance'', in \textit{Proc. Annu. Meeting Assoc. Comput. Linguistics and Int. Joint Conf. Natural Language Processing}, 2021. [Online]. Available: \url{https://arxiv.org/abs/2105.07624}
+
+\bibitem{gao}
+T. Gao, H. Yen, J. Yu, and D. Chen, ``Enabling large language models to generate text with citations'', in \textit{Proc. Conf. Empirical Methods Natural Language Processing}, 2023. [Online]. Available: \url{https://arxiv.org/abs/2305.14627}
+
+\bibitem{min}
+S. Min \textit{et al.}, ``FActScore: Fine-grained atomic evaluation of factual precision in long form text generation'', in \textit{Proc. Conf. Empirical Methods Natural Language Processing}, 2023. [Online]. Available: \url{https://arxiv.org/abs/2305.14251}
+
+\bibitem{tavily}
+Tavily, ``Search'', \textit{Tavily API Reference}. [Online]. Available: \url{https://docs.tavily.com/documentation/api-reference/endpoint/search}
+
+\end{thebibliography}
+\end{document}
